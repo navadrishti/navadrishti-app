@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSessionFromRequest, listAttendanceAssignments } from "@/lib/attendance";
 import { hasServerEnv } from "@/lib/env";
+import { findAccountBlockReason } from "@/lib/account-access";
 
 export const runtime = "nodejs";
 
@@ -33,7 +34,12 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const userId = Number(session.ngoId || session.id);
+    const userId = Number(session.id);
+    const blockReason = await findAccountBlockReason(userId, session.role);
+    if (blockReason) {
+      return NextResponse.json({ ok: false, error: blockReason }, { status: 403 });
+    }
+
     const data = await listAttendanceAssignments(userId);
     return NextResponse.json({ ok: true, data });
   } catch (error) {
