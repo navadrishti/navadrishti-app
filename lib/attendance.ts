@@ -566,6 +566,14 @@ export async function markAttendance(input: {
 }) {
   const supabase = getServerSupabaseClient();
   const userId = Number(input.session.ngoId || input.session.id);
+  const sessionUserId = Number(input.session.id);
+  const expectedUserType =
+    input.session.role === "ngo" || input.session.role === "individual"
+      ? input.session.role
+      : null;
+  if (!Number.isSafeInteger(sessionUserId) || sessionUserId <= 0 || !expectedUserType) {
+    throw new AttendanceError("This account cannot mark attendance.", 403);
+  }
   const today = resolveAttendanceDate(input.attendanceDate);
 
   const photos = input.photos || [];
@@ -576,7 +584,7 @@ export async function markAttendance(input: {
     throw new AttendanceError("Location is required to mark attendance", 400);
   }
 
-  const blockReason = await findAccountBlockReason(userId);
+  const blockReason = await findAccountBlockReason(sessionUserId, expectedUserType);
   if (blockReason) throw new AttendanceError(blockReason, 403);
 
   const { data: assignment, error } = await supabase
