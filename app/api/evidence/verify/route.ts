@@ -27,7 +27,7 @@ export async function POST(request: NextRequest) {
   if (session.role !== "ngo") return fail("Evidence verification is available for NGO accounts.", 403);
 
   const ngoId = Number(session.ngoId);
-  const blockReason = await findAccountBlockReason(ngoId);
+  const blockReason = await findAccountBlockReason(ngoId, "ngo");
   if (blockReason) return fail(blockReason, 403);
 
   let body: { entity_id?: unknown; recheck_media_bytes?: unknown };
