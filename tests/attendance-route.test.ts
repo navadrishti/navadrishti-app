@@ -28,13 +28,14 @@ vi.mock("@/lib/cloudinary", () => ({
 }));
 
 const { POST } = await import("@/app/api/attendance/[assignmentId]/route");
+const { GET: getAttendanceAssignments } = await import("@/app/api/attendance/assignments/route");
 const { getLocalDateString, resolveAttendanceDate, AttendanceError } = await import("@/lib/attendance");
 
 const photoBytes = "selfie-bytes";
 const photoHash = createHash("sha256").update(photoBytes).digest("hex");
 const today = getLocalDateString();
 
-const activeUser = { data: { account_status: "active", locked_until: null, profile_data: {} } };
+const activeUser = { data: { user_type: "ngo", account_status: "active", locked_until: null, profile_data: {} } };
 const campaignAssignment = {
   id: "as-1",
   target_type: "campaign",
@@ -71,6 +72,38 @@ const context = { params: Promise.resolve({ assignmentId: "as-1" }) };
 
 beforeEach(() => {
   session.role = "ngo";
+});
+
+describe("GET /api/attendance/assignments", () => {
+  it("denies the attendance roster when the live account has been suspended", async () => {
+    fake.reset({
+      "users.select": [{
+        data: { user_type: "ngo", account_status: "suspended", locked_until: null, profile_data: {} },
+      }],
+    });
+    const request = new NextRequest("http://field.test/api/attendance/assignments", {
+      headers: { cookie: "navadrishti_session=valid" },
+    });
+
+    const response = await getAttendanceAssignments(request);
+    expect(response.status).toBe(403);
+    expect(fake.queries.map((query) => query.table)).not.toContain("service_engagement_assignments");
+  });
+
+  it("denies a signed NGO session when the live account role has changed", async () => {
+    fake.reset({
+      "users.select": [{
+        data: { user_type: "company", account_status: "active", locked_until: null, profile_data: {} },
+      }],
+    });
+    const request = new NextRequest("http://field.test/api/attendance/assignments", {
+      headers: { cookie: "navadrishti_session=valid" },
+    });
+
+    const response = await getAttendanceAssignments(request);
+    expect(response.status).toBe(403);
+    expect(fake.queries.map((query) => query.table)).not.toContain("service_engagement_assignments");
+  });
 });
 
 describe("attendance date from the device", () => {
