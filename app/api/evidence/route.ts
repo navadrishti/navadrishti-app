@@ -107,7 +107,7 @@ export async function POST(request: NextRequest) {
 
     if (session.role === "ngo") {
       const ngoId = Number(session.ngoId);
-      const blockReason = await findAccountBlockReason(ngoId);
+      const blockReason = await findAccountBlockReason(ngoId, "ngo");
       if (blockReason) return fail(blockReason, 403);
       actor = {
         role: "ngo",
