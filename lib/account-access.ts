@@ -3,6 +3,7 @@ import { getServerSupabaseClient } from "@/lib/supabase-server";
 // Mirrors getAccountAccessBlockReason in the platform (lib/auth/account-status.ts); keep both in sync.
 
 type AccountAccessInput = {
+  user_type?: unknown;
   account_status?: unknown;
   locked_until?: unknown;
   profile_data?: unknown;
@@ -47,15 +48,30 @@ export function getAccountAccessBlockReason(input: AccountAccessInput): string |
   return null;
 }
 
-/** Re-checks the platform account on every write so suspensions apply to existing field sessions. */
-export async function findAccountBlockReason(userId: number): Promise<string | null> {
+/**
+ * Re-checks the live account behind a signed PWA session.
+ * Session roles are application claims, not Supabase Auth identities, so compare
+ * them with the current users.user_type row before returning protected data.
+ */
+export async function findAccountBlockReason(
+  userId: number,
+  expectedUserType?: "ngo" | "individual"
+): Promise<string | null> {
   const { data, error } = await getServerSupabaseClient()
     .from("users")
-    .select("account_status, locked_until, profile_data")
+    .select("user_type, account_status, locked_until, profile_data")
     .eq("id", userId)
     .maybeSingle();
 
   if (error) throw error;
   if (!data) return "Account not found.";
+
+  if (
+    expectedUserType &&
+    String(data.user_type || "").trim().toLowerCase() !== expectedUserType
+  ) {
+    return "This account is no longer eligible for this field app session.";
+  }
+
   return getAccountAccessBlockReason(data);
 }
