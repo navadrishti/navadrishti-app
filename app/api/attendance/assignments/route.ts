@@ -35,7 +35,8 @@ export async function GET(request: NextRequest) {
 
   try {
     const userId = Number(session.id);
-    const blockReason = await findAccountBlockReason(userId, session.role);
+    const expectedUserType = session.role === "ngo" ? "ngo" : "individual";
+    const blockReason = await findAccountBlockReason(userId, expectedUserType);
     if (blockReason) {
       return NextResponse.json({ ok: false, error: blockReason }, { status: 403 });
     }
