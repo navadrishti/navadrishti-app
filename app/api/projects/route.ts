@@ -3,6 +3,7 @@ import { SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/session";
 import { getServerSupabaseClient } from "@/lib/supabase-server";
 import { resolveFieldOfficerAssignedProjects } from "@/lib/field-officer-projects";
 import { fieldOfficerHasPermission } from "@/lib/field-officer-auth";
+import { findAccountBlockReason } from "@/lib/account-access";
 
 export const runtime = "nodejs";
 
@@ -165,6 +166,19 @@ export async function GET(request: NextRequest) {
         error: "Projects are available for NGO accounts.",
       },
       { status: 403 }
+    );
+  }
+
+  try {
+    const blockReason = await findAccountBlockReason(Number(session.id), "ngo");
+    if (blockReason) {
+      return NextResponse.json({ ok: false, error: blockReason }, { status: 403 });
+    }
+  } catch (error) {
+    console.error("[api/projects] NGO session revalidation failed:", error);
+    return NextResponse.json(
+      { ok: false, error: "Unable to verify account access right now." },
+      { status: 503 }
     );
   }
 
