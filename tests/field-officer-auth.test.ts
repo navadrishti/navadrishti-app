@@ -125,6 +125,22 @@ function foSession(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function ngoSession(overrides: Record<string, unknown> = {}) {
+  const now = Date.now();
+  return {
+    id: "21",
+    name: "Asha Foundation",
+    ngoId: 21,
+    ngoName: "Asha Foundation",
+    email: "ngo@example.org",
+    role: "ngo" as const,
+    issuedAt: now,
+    expiresAt: now + 60 * 60 * 1000,
+    createdAt: new Date(now).toISOString(),
+    ...overrides,
+  };
+}
+
 beforeEach(() => {
   fake.reset({});
 });
@@ -276,6 +292,103 @@ describe("Field Officer login", () => {
 });
 
 describe("Field Officer session enforcement", () => {
+  it("clears an existing NGO session when the live account has been suspended", async () => {
+    const token = createSessionToken(ngoSession());
+    fake.reset({
+      "users.select": [{
+        data: {
+          id: 21,
+          user_type: "ngo",
+          account_status: "suspended",
+          locked_until: null,
+          profile_data: {},
+        },
+      }],
+    });
+
+    const response = await sessionGet(
+      withSessionCookie(new NextRequest("http://field.test/api/session"), token)
+    );
+    const body = await response.json();
+    expect(body.session).toBeNull();
+    expect(response.headers.get("set-cookie") || "").toMatch(/navadrishti_session=;/);
+    expect(fake.find("users", "select")).toHaveLength(1);
+  });
+
+  it("clears an NGO session when the live account type no longer matches", async () => {
+    const token = createSessionToken(ngoSession());
+    fake.reset({
+      "users.select": [{
+        data: {
+          id: 21,
+          user_type: "company",
+          account_status: "active",
+          locked_until: null,
+          profile_data: {},
+        },
+      }],
+    });
+
+    const response = await sessionGet(
+      withSessionCookie(new NextRequest("http://field.test/api/session"), token)
+    );
+    const body = await response.json();
+    expect(body.session).toBeNull();
+    expect(response.headers.get("set-cookie") || "").toMatch(/navadrishti_session=;/);
+  });
+
+  it("keeps an active NGO session and loads its profile", async () => {
+    const token = createSessionToken(ngoSession());
+    fake.reset({
+      "users.select": [
+        {
+          data: {
+            id: 21,
+            user_type: "ngo",
+            account_status: "active",
+            locked_until: null,
+            profile_data: {},
+          },
+        },
+        {
+          data: {
+            name: "Asha Foundation",
+            profile_image: null,
+            profile_data: {},
+          },
+        },
+      ],
+    });
+
+    const response = await sessionGet(
+      withSessionCookie(new NextRequest("http://field.test/api/session"), token)
+    );
+    const body = await response.json();
+    expect(body.session).toMatchObject({ id: "21", role: "ngo" });
+    expect(body.profile.name).toBe("Asha Foundation");
+  });
+
+  it("denies NGO project reads when the live account is blocked", async () => {
+    const token = createSessionToken(ngoSession());
+    fake.reset({
+      "users.select": [{
+        data: {
+          id: 21,
+          user_type: "ngo",
+          account_status: "banned",
+          locked_until: null,
+          profile_data: {},
+        },
+      }],
+    });
+
+    const response = await projectsGet(
+      withSessionCookie(new NextRequest("http://field.test/api/projects"), token)
+    );
+    expect(response.status).toBe(403);
+    expect(fake.queries.map((query) => query.table)).not.toContain("csr_projects");
+  });
+
   it("rejects deactivated officers even with an existing cookie", async () => {
     const token = createSessionToken(foSession());
     fake.reset({
