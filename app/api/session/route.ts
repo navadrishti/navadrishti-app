@@ -3,6 +3,7 @@ import { SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/session";
 import { getMissingServerEnv, hasServerEnv } from "@/lib/env";
 import { getMissingServerSupabaseEnv, getServerSupabaseClient } from "@/lib/supabase-server";
 import { resolveUserAvatarUrl } from "@/lib/utils";
+import { findAccountBlockReason } from "@/lib/account-access";
 import {
   clearSessionCookie,
   evaluateFieldOfficerSession,
@@ -81,6 +82,37 @@ export async function GET(request: NextRequest) {
         session: null,
         profile: null,
         error: "Sign-in is temporarily unavailable. Try again shortly.",
+      });
+      clearSessionCookie(response);
+      return response;
+    }
+  }
+
+  if (session.role === "ngo" || session.role === "individual") {
+    let blockReason: string | null;
+    try {
+      blockReason = await findAccountBlockReason(Number(session.id), session.role);
+    } catch (error) {
+      console.error("[api/session] account revalidation failed:", error);
+      return NextResponse.json(
+        {
+          configured: hasServerEnv(),
+          missingEnv,
+          session: null,
+          profile: null,
+          error: "Sign-in is temporarily unavailable. Try again shortly.",
+        },
+        { status: 503 }
+      );
+    }
+
+    if (blockReason) {
+      const response = NextResponse.json({
+        configured: hasServerEnv(),
+        missingEnv,
+        session: null,
+        profile: null,
+        error: blockReason,
       });
       clearSessionCookie(response);
       return response;
