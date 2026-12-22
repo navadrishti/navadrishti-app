@@ -60,6 +60,52 @@ type EvidenceActor =
       identity: FieldOfficerIdentityRow;
     };
 
+type EvidenceAsset = {
+  url: string;
+  asset_id?: string;
+  format?: string;
+  bytes: number | null;
+  mime_type: string | null;
+  file_name: string | null;
+  content_sha256: string;
+};
+
+type SavedEvidenceMedia = {
+  id: string;
+  media_url: string;
+  mime_type: string | null;
+  file_name: string | null;
+  file_size_bytes: number | null;
+};
+
+function evidenceMediaId(immutableHash: string, milestoneId: string, userId: number, index: number) {
+  const hex = hashMediaBytes(Buffer.from(JSON.stringify([immutableHash, milestoneId, userId, index])));
+  // Deterministic UUID for one attachment slot so concurrent retries cannot create two rows.
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+async function loadEvidenceMedia(
+  supabase: ReturnType<typeof getServerSupabaseClient>,
+  evidenceId: string
+): Promise<SavedEvidenceMedia[]> {
+  const { data, error } = await supabase
+    .from("csr_milestone_evidence_media")
+    .select("id, media_url, mime_type, file_name, file_size_bytes")
+    .eq("evidence_id", evidenceId);
+  if (error) throw error;
+  return data ?? [];
+}
+
+function savedEvidenceAsset(row: SavedEvidenceMedia, contentHash: string): EvidenceAsset {
+  return {
+    url: row.media_url,
+    bytes: row.file_size_bytes,
+    mime_type: row.mime_type,
+    file_name: row.file_name,
+    content_sha256: contentHash,
+  };
+}
+
 export async function POST(request: NextRequest) {
   const token = request.cookies.get(SESSION_COOKIE_NAME)?.value;
   const session = verifySessionToken(token);
@@ -251,27 +297,6 @@ export async function POST(request: NextRequest) {
     const proofError = assertClientMediaProofs(data.mediaProofHashes ?? body.media_proof_hashes, mediaContentHashes);
     if (proofError) return fail(proofError, 400);
 
-    const folderPath = `navadrishti/ngo-${actor.ngoUserId}/${milestone ? `milestone-${sanitizeCloudinarySegment(milestone.id)}` : `project-${sanitizeCloudinarySegment(String(project.id))}`}`;
-    const cloudinaryAssets = [];
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      const buffer = fileBuffers[i];
-      const upload = await uploadBufferToCloudinary(buffer, {
-        folder: folderPath,
-        resource_type: "auto",
-      });
-
-      cloudinaryAssets.push({
-        url: upload.secure_url,
-        asset_id: upload.asset_id,
-        format: upload.format,
-        bytes: upload.bytes,
-        mime_type: file.type,
-        file_name: file.name || null,
-        content_sha256: mediaContentHashes[i],
-      });
-    }
-
     const capturedAt = validTimestamp(body.timestamp);
     const {
       uploaded_by: _ignoreUploadedBy,
@@ -280,17 +305,6 @@ export async function POST(request: NextRequest) {
       deviceId: _ignoreDeviceId,
       ...safeClientData
     } = data as Record<string, unknown>;
-
-    const finalData = {
-      ...safeClientData,
-      media: cloudinaryAssets,
-      media_content_hashes: mediaContentHashes,
-      capturedAtServer: new Date().toISOString(),
-      actor_role: actor.role,
-      resolved_ngo_user_id: actor.ngoUserId,
-      resolved_uploaded_by: actor.uploadedBy,
-      field_officer_identity_id: actor.identity?.id ?? null,
-    };
 
     const chainEntityId = milestone?.id || String(project.id);
     const { data: lastEvent, error: lastEventError } = await supabase
@@ -327,21 +341,97 @@ export async function POST(request: NextRequest) {
       return fail("Evidence chain tip changed. Retry sync to append to the latest tip.", 409);
     }
 
-    const authoritativeHash = calculateEvidenceChainHash({
+    const immutableHash = evidenceImmutableHash(event_id);
+    const { data: existingEvidence, error: existingEvidenceError } = milestone
+      ? await supabase
+          .from("csr_milestone_evidence")
+          .select("id, captured_at, evidence_summary")
+          .eq("immutable_hash", immutableHash)
+          .eq("milestone_id", milestone.id)
+          .eq("ngo_user_id", actor.ngoUserId)
+          .eq("uploaded_by", actor.uploadedBy)
+          .maybeSingle()
+      : { data: null, error: null };
+    if (existingEvidenceError) throw existingEvidenceError;
+
+    const submittedHashes = existingEvidence?.evidence_summary?.media_content_hashes;
+    if (Array.isArray(submittedHashes) && JSON.stringify(submittedHashes) !== JSON.stringify(mediaContentHashes)) {
+      return fail("Retry with the original files for this evidence submission.", 422);
+    }
+
+    const mediaIds = files.map((_, index) =>
+      evidenceMediaId(immutableHash, chainEntityId, actor.uploadedBy, index)
+    );
+    const savedMedia = existingEvidence
+      ? await loadEvidenceMedia(supabase, existingEvidence.id)
+      : [];
+    const legacyMedia = savedMedia.filter((row) => !mediaIds.includes(row.id));
+    for (const row of legacyMedia) {
+      const hashes = files.flatMap((file, index) =>
+        row.file_name === (file.name || null) && row.mime_type === (file.type || null)
+          ? [mediaContentHashes[index]]
+          : []
+      );
+      if (new Set(hashes).size > 1) {
+        return fail("Existing attachments cannot be matched to the original files.", 422);
+      }
+    }
+    const savedSlots = files.map((file, index) => {
+      const matchingId = savedMedia.findIndex((row) => row.id === mediaIds[index]);
+      // Old submissions used database-generated media IDs.
+      const slot = matchingId >= 0 ? matchingId : savedMedia.findIndex((row) =>
+        row.file_name === (file.name || null) && row.mime_type === (file.type || null) &&
+        !mediaIds.includes(row.id)
+      );
+      return slot >= 0 ? savedMedia.splice(slot, 1)[0] : null;
+    });
+    if (savedMedia.length > 0) {
+      return fail("Retry with the original files for this evidence submission.", 422);
+    }
+
+    const folderPath = `navadrishti/ngo-${actor.ngoUserId}/${milestone ? `milestone-${sanitizeCloudinarySegment(milestone.id)}` : `project-${sanitizeCloudinarySegment(String(project.id))}`}`;
+    const cloudinaryAssets: EvidenceAsset[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const saved = savedSlots[i];
+      if (saved) {
+        cloudinaryAssets.push(savedEvidenceAsset(saved, mediaContentHashes[i]));
+        continue;
+      }
+
+      const file = files[i];
+      const upload = await uploadBufferToCloudinary(fileBuffers[i], {
+        folder: folderPath,
+        resource_type: "auto",
+      });
+      cloudinaryAssets.push({
+        url: upload.secure_url,
+        asset_id: upload.asset_id,
+        format: upload.format,
+        bytes: upload.bytes,
+        mime_type: file.type,
+        file_name: file.name || null,
+        content_sha256: mediaContentHashes[i],
+      });
+    }
+
+    const finalData = {
+      ...safeClientData,
+      media: cloudinaryAssets,
+      media_content_hashes: mediaContentHashes,
+      capturedAtServer: new Date().toISOString(),
+      actor_role: actor.role,
+      resolved_ngo_user_id: actor.ngoUserId,
+      resolved_uploaded_by: actor.uploadedBy,
+      field_officer_identity_id: actor.identity?.id ?? null,
+    };
+    const payloadHash = () => calculateEvidenceChainHash({
       prevHash,
       sealedData: finalData,
       mediaContentHashes,
     });
 
+    let evidenceId: string | undefined = existingEvidence?.id;
     if (milestone) {
-      const immutableHash = evidenceImmutableHash(event_id);
-      const { data: existingEvidence, error: existingEvidenceError } = await supabase
-        .from("csr_milestone_evidence")
-        .select("id")
-        .eq("immutable_hash", immutableHash)
-        .maybeSingle();
-      if (existingEvidenceError) throw existingEvidenceError;
-
       if (!existingEvidence) {
         const { data: evidence, error: evidenceError } = await supabase
           .from("csr_milestone_evidence")
@@ -359,7 +449,7 @@ export async function POST(request: NextRequest) {
             evidence_summary: {
               source: actor.source,
               field_event_id: event_id,
-              payload_hash: authoritativeHash,
+              payload_hash: payloadHash(),
               media_content_hashes: mediaContentHashes,
               beneficiary_name: data.beneficiaryName || null,
               interaction_type: data.interactionType || null,
@@ -373,37 +463,39 @@ export async function POST(request: NextRequest) {
           .select("id")
           .single();
         if (evidenceError) throw evidenceError;
+        evidenceId = evidence.id;
+      }
+      if (!evidenceId) throw new Error("Evidence row was not saved.");
 
-        const mediaRows = cloudinaryAssets.map((asset) => ({
-          evidence_id: evidence.id,
-          media_type: evidenceMediaType(asset.mime_type) || "image",
-          media_url: asset.url,
-          mime_type: asset.mime_type || null,
-          file_name: asset.file_name,
-          file_size_bytes: asset.bytes ?? null,
-          captured_at: capturedAt,
-        }));
-        if (mediaRows.length > 0) {
-          const { error: mediaError } = await supabase.from("csr_milestone_evidence_media").insert(mediaRows);
-          if (mediaError) throw mediaError;
+      const missingMediaRows = cloudinaryAssets.flatMap((asset, index) => savedSlots[index] ? [] : [{
+        id: mediaIds[index],
+        evidence_id: evidenceId,
+        media_type: evidenceMediaType(asset.mime_type) || "image",
+        media_url: asset.url,
+        mime_type: asset.mime_type || null,
+        file_name: asset.file_name,
+        file_size_bytes: asset.bytes,
+        captured_at: existingEvidence?.captured_at ?? capturedAt,
+      }]);
+      if (missingMediaRows.length > 0) {
+        const { data: insertedMedia, error: mediaError } = await supabase
+          .from("csr_milestone_evidence_media")
+          .upsert(missingMediaRows, { onConflict: "id", ignoreDuplicates: true })
+          .select("id");
+        if (mediaError) throw mediaError;
+
+        if (insertedMedia?.length !== missingMediaRows.length) {
+          // A concurrent retry may have saved one of these attachment IDs first.
+          const canonicalMedia = await loadEvidenceMedia(supabase, evidenceId);
+          for (const row of missingMediaRows) {
+            const saved = canonicalMedia.find((item) => item.id === row.id);
+            if (!saved) throw new Error("Evidence attachment was not saved.");
+            const index = mediaIds.indexOf(row.id);
+            if (saved.media_url !== cloudinaryAssets[index].url) {
+              cloudinaryAssets[index] = savedEvidenceAsset(saved, mediaContentHashes[index]);
+            }
+          }
         }
-
-        const { error: auditError } = await supabase.from("csr_audit_log").insert({
-          entity_type: "evidence",
-          entity_id: evidence.id,
-          event_type: "milestone_evidence_submitted",
-          event_hash: `evidence_submitted:${evidence.id}:${Date.now()}`,
-          event_payload: {
-            milestone_id: milestone.id,
-            project_id: project.id,
-            uploaded_by: actor.uploadedBy,
-            ngo_user_id: actor.ngoUserId,
-            source: actor.source,
-            field_officer_identity_id: actor.identity?.id ?? null,
-          },
-          created_by: actor.uploadedBy,
-        });
-        if (auditError) console.error("[api/evidence] audit log insert failed:", auditError);
       }
 
       const { error: statusError } = await supabase
@@ -414,6 +506,7 @@ export async function POST(request: NextRequest) {
       if (statusError) throw statusError;
     }
 
+    const authoritativeHash = payloadHash();
     const { data: inserted, error: insertError } = await supabase
       .from("field_events")
       .insert({
@@ -449,6 +542,26 @@ export async function POST(request: NextRequest) {
         return fail("Evidence chain tip changed. Retry sync to append to the latest tip.", 409);
       }
       throw insertError;
+    }
+
+    // Log the submission once, after this request has won the event insert.
+    if (milestone && evidenceId) {
+      const { error: auditError } = await supabase.from("csr_audit_log").insert({
+        entity_type: "evidence",
+        entity_id: evidenceId,
+        event_type: "milestone_evidence_submitted",
+        event_hash: `evidence_submitted:${evidenceId}:${Date.now()}`,
+        event_payload: {
+          milestone_id: milestone.id,
+          project_id: project.id,
+          uploaded_by: actor.uploadedBy,
+          ngo_user_id: actor.ngoUserId,
+          source: actor.source,
+          field_officer_identity_id: actor.identity?.id ?? null,
+        },
+        created_by: actor.uploadedBy,
+      });
+      if (auditError) console.error("[api/evidence] audit log insert failed:", auditError);
     }
 
     return NextResponse.json<SyncApiResponse>({

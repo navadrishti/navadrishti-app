@@ -146,6 +146,7 @@ describe("participation attendance rules", () => {
       "csr_projects.select": [{ data: { id: "p-1", ngo_user_id: 7 } }],
       "csr_milestone_evidence.select": [{ data: null }],
       "csr_milestone_evidence.insert": [{ data: { id: "ev-1" } }],
+      "csr_milestone_evidence_media.upsert": [{ data: [{ id: "media-1" }] }],
       "field_events.insert": [{ data: { id: "fe-1" } }],
     });
 
