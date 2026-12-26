@@ -24,6 +24,7 @@ vi.mock("@/lib/cloudinary", () => ({
 }));
 
 const { POST } = await import("@/app/api/evidence/route");
+const { uploadBufferToCloudinary } = await import("@/lib/cloudinary");
 
 const activeUser = { data: { account_status: "active", locked_until: null, profile_data: {} } };
 const milestone = { id: "m-1", project_id: "p-1", status: "pending" };
@@ -68,6 +69,7 @@ function evidenceRequest(
 
 beforeEach(() => {
   session.role = "ngo";
+  vi.mocked(uploadBufferToCloudinary).mockClear();
 });
 
 describe("POST /api/evidence", () => {
@@ -85,6 +87,7 @@ describe("POST /api/evidence", () => {
       "csr_projects.select": [{ data: { id: "p-1", ngo_user_id: 7 } }],
       "csr_milestone_evidence.select": [{ data: null }],
       "csr_milestone_evidence.insert": [{ data: { id: "ev-1" } }],
+      "csr_milestone_evidence_media.upsert": [{ data: [{ id: "media-1" }] }],
       "field_events.insert": [{ data: { id: "fe-1" } }],
     });
 
@@ -105,7 +108,7 @@ describe("POST /api/evidence", () => {
       submission_status: "submitted",
       immutable_hash: "field_event:rec-1",
     });
-    const [mediaInsert] = fake.find("csr_milestone_evidence_media", "insert");
+    const [mediaInsert] = fake.find("csr_milestone_evidence_media", "upsert");
     expect(mediaInsert.payload).toEqual([
       expect.objectContaining({ evidence_id: "ev-1", media_type: "image", mime_type: "image/jpeg", file_name: "proof.jpg" }),
     ]);
@@ -234,6 +237,7 @@ describe("POST /api/evidence", () => {
       "csr_projects.select": [{ data: { id: "p-1", ngo_user_id: 7 } }],
       "csr_milestone_evidence.select": [{ data: null }],
       "csr_milestone_evidence.insert": [{ data: { id: "ev-1" } }],
+      "csr_milestone_evidence_media.upsert": [{ data: [{ id: "media-1" }] }],
       "field_events.insert": [{ data: { id: "fe-2" } }],
     });
 
@@ -311,6 +315,7 @@ describe("POST /api/evidence", () => {
       "csr_projects.select": [{ data: { id: "p-1", ngo_user_id: 7 } }],
       "csr_milestone_evidence.select": [{ data: null }],
       "csr_milestone_evidence.insert": [{ data: { id: "ev-1" } }],
+      "csr_milestone_evidence_media.upsert": [{ data: [{ id: "media-1" }] }],
       "field_events.insert": [{ error: { code: "23505", message: "duplicate key" } }],
     });
 
@@ -325,20 +330,125 @@ describe("POST /api/evidence", () => {
     });
   });
 
-  it("reuses evidence written by an interrupted earlier attempt", async () => {
-    fake.reset({
+  function retryQueries() {
+    return {
       "users.select": [activeUser],
       "field_events.select": [...emptyChainSelects],
       "csr_project_milestones.select": [{ data: milestone }, { data: [milestone] }],
       "csr_projects.select": [{ data: { id: "p-1", ngo_user_id: 7 } }],
-      "csr_milestone_evidence.select": [{ data: { id: "ev-1" } }],
+      "csr_milestone_evidence.select": [{
+        data: { id: "ev-1", evidence_summary: { media_content_hashes: [hashMediaBytes(Buffer.from("abcd"))] } },
+      }],
       "field_events.insert": [{ data: { id: "fe-1" } }],
+    };
+  }
+
+  it("repairs a failed attachment write on retry before acknowledging the evidence", async () => {
+    fake.reset({
+      ...retryQueries(),
+      "csr_milestone_evidence.select": [{ data: null }],
+      "csr_milestone_evidence.insert": [{ data: { id: "ev-1" } }],
+      "csr_milestone_evidence_media.upsert": [{ error: { message: "simulated attachment write failure" } }],
+    });
+
+    expect((await POST(evidenceRequest())).status).toBe(500);
+    expect(fake.find("csr_project_milestones", "update")).toHaveLength(0);
+    expect(fake.find("field_events", "insert")).toHaveLength(0);
+    const firstWrite = fake.find("csr_milestone_evidence_media", "upsert")[0];
+
+    fake.reset({
+      ...retryQueries(),
+      "csr_milestone_evidence_media.select": [{ data: [] }],
+      "csr_milestone_evidence_media.upsert": [{ data: [{ id: "media-1" }] }],
     });
 
     const response = await POST(evidenceRequest());
     expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ ok: true, eventId: "fe-1" });
     expect(fake.find("csr_milestone_evidence", "insert")).toHaveLength(0);
-    expect(fake.find("field_events", "insert")).toHaveLength(1);
+    const retryWrite = fake.find("csr_milestone_evidence_media", "upsert")[0];
+    expect(retryWrite.payload).toEqual(firstWrite.payload);
+    expect(fake.queries.indexOf(retryWrite)).toBeLessThan(fake.queries.indexOf(fake.find("field_events", "insert")[0]));
+  });
+
+  it("reuses an attachment saved before an interruption when appending the event", async () => {
+    const savedUrl = "https://res.cloudinary.com/demo/image/upload/already-saved.jpg";
+    fake.reset({
+      ...retryQueries(),
+      "csr_milestone_evidence_media.select": [{
+        data: [{ id: "old-media-id", media_url: savedUrl, file_name: "proof.jpg", mime_type: "image/jpeg", file_size_bytes: 4 }],
+      }],
+    });
+
+    const response = await POST(evidenceRequest());
+    expect(response.status).toBe(200);
+    expect(uploadBufferToCloudinary).not.toHaveBeenCalled();
+    expect(fake.find("csr_milestone_evidence_media", "upsert")).toHaveLength(0);
+    expect(fake.find("field_events", "insert")[0].payload).toMatchObject({
+      payload: { media: [expect.objectContaining({ url: savedUrl })] },
+    });
+  });
+
+  it("uses the saved URL when another retry wins the attachment upsert", async () => {
+    const hex = hashMediaBytes(Buffer.from(JSON.stringify(["field_event:rec-1", "m-1", 7, 0])));
+    const mediaId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+    const savedUrl = "https://res.cloudinary.com/demo/image/upload/first-retry.jpg";
+    fake.reset({
+      ...retryQueries(),
+      "csr_milestone_evidence_media.select": [
+        { data: [] },
+        { data: [{ id: mediaId, media_url: savedUrl, file_name: "proof.jpg", mime_type: "image/jpeg", file_size_bytes: 4 }] },
+      ],
+      "csr_milestone_evidence_media.upsert": [{ data: [] }],
+    });
+
+    const response = await POST(evidenceRequest());
+    expect(response.status).toBe(200);
+    expect(fake.find("field_events", "insert")[0].payload).toMatchObject({
+      payload: { media: [expect.objectContaining({ url: savedUrl })] },
+    });
+  });
+
+  it("keeps the retry pending when an attachment cannot be confirmed in the database", async () => {
+    fake.reset({
+      ...retryQueries(),
+      "csr_milestone_evidence_media.select": [{ data: [] }, { data: [] }],
+      "csr_milestone_evidence_media.upsert": [{ data: [] }],
+    });
+
+    expect((await POST(evidenceRequest())).status).toBe(500);
+    expect(fake.find("csr_project_milestones", "update")).toHaveLength(0);
+    expect(fake.find("field_events", "insert")).toHaveLength(0);
+    expect(fake.find("csr_audit_log", "insert")).toHaveLength(0);
+  });
+
+  it("does not duplicate a submission audit when another retry saved the event", async () => {
+    fake.reset({
+      ...retryQueries(),
+      "field_events.select": [
+        ...emptyChainSelects,
+        { data: { id: "fe-winner", payload_hash: "saved-hash", ngo_id: 7 } },
+      ],
+      "field_events.insert": [{ error: { code: "23505", message: "duplicate event" } }],
+      "csr_milestone_evidence_media.upsert": [{ data: [{ id: "media-1" }] }],
+    });
+
+    const response = await POST(evidenceRequest());
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ ok: true, eventId: "fe-winner" });
+    expect(fake.find("csr_audit_log", "insert")).toHaveLength(0);
+  });
+
+  it("rejects a retry with different file bytes before writing attachments", async () => {
+    fake.reset(retryQueries());
+
+    const response = await POST(evidenceRequest({
+      files: [new File(["different"], "proof.jpg", { type: "image/jpeg" })],
+    }));
+
+    expect(response.status).toBe(422);
+    expect(uploadBufferToCloudinary).not.toHaveBeenCalled();
+    expect(fake.find("field_events", "insert")).toHaveLength(0);
   });
 
   it("blocks suspended accounts that still hold a field session", async () => {
